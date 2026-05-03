@@ -1,5 +1,7 @@
 # postprocess_worker
 import asyncio
+import base64
+import io
 import logging
 import os  # Still needed for symlink and remove operations
 import shutil
@@ -13,6 +15,12 @@ import aiofiles.os
 import aiohttp
 
 from config import OUTPUT_DIR, S3_CONFIG, S3_ENABLED, WEBHOOK_CONFIG, WEBHOOK_ENABLED
+
+try:
+    from PIL import Image
+    _PIL_AVAILABLE = True
+except ImportError:
+    _PIL_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +66,9 @@ class PostprocessWorker:
                 if hasattr(result, 'comfyui_response') and result.comfyui_response:
                     logger.info(f"Processing outputs for {request_id}")
                     logger.debug(f"ComfyUI response structure: {json.dumps(result.comfyui_response, indent=2)[:1000]}")
-                    
+
                     # Move generated assets to organized directory
-                    await self.move_assets(request_id, result)
+                    await self.move_assets(request_id, result, request.input)
                     
                     # Handle S3 upload - check payload first, then environment variables
                     s3_config = await self.get_s3_config(request.input)
@@ -119,7 +127,7 @@ class PostprocessWorker:
             
         logger.info(f"PostprocessWorker {self.worker_id} finished")
     
-    async def move_assets(self, request_id: str, result) -> None:
+    async def move_assets(self, request_id: str, result, request_input=None) -> None:
         """Move generated assets to organized directory structure"""
         try:
             # Create job-specific output directory
@@ -191,11 +199,12 @@ class PostprocessWorker:
                             
                             # Process this output file
                             processed = await self._process_output_file(
-                                item, 
-                                job_output_dir, 
+                                item,
+                                job_output_dir,
                                 request_id,
                                 node_id,
-                                output_type
+                                output_type,
+                                request_input,
                             )
                             if processed:
                                 processed_files.append(processed)
@@ -208,8 +217,8 @@ class PostprocessWorker:
             logger.error(f"Error moving assets for {request_id}: {e}", exc_info=True)
             raise
 
-    async def _process_output_file(self, item: Dict, job_output_dir: Path, request_id: str, node_id: str, output_type: str) -> Optional[Dict]:
-        """Process a single output file - copy to job directory and create symlink"""
+    async def _process_output_file(self, item: Dict, job_output_dir: Path, request_id: str, node_id: str, output_type: str, request_input=None) -> Optional[Dict]:
+        """Process a single output file - copy to job directory, optionally convert + base64-encode"""
         try:
             filename = item.get('filename', '')
             subfolder = item.get('subfolder', '')
@@ -250,18 +259,30 @@ class PostprocessWorker:
             
             # Copy the file (using real path to handle symlinks)
             await self._copy_file_async(real_original_path, dest_path)
-            
-            # Remove original file/symlink and create new symlink pointing to our copy
+
+            # Optional format conversion (only for image outputs)
+            convert_output = getattr(request_input, "convert_output", None) if request_input else None
+            if convert_output and output_type == "images":
+                try:
+                    converted_path = await self._convert_image(dest_path, convert_output)
+                    if converted_path and converted_path != dest_path:
+                        # Replace dest_path with the converted file
+                        await self._remove_file_async(dest_path)
+                        dest_path = converted_path
+                        filename = dest_path.name
+                except Exception as conv_err:
+                    logger.error(f"Image conversion failed for {dest_path}: {conv_err}")
+
+            # Remove original file/symlink and create new symlink pointing to our (possibly converted) copy
             if original_path.exists() or original_path.is_symlink():
                 await self._remove_file_async(original_path)
-            
+
             # Create symlink from original location to our copy
             await self._create_symlink_async(dest_path, original_path)
-            
+
             logger.debug(f"Created symlink: {original_path} -> {dest_path}")
-            
-            # Return file info for result
-            return {
+
+            record = {
                 "filename": filename,
                 "local_path": str(dest_path),
                 "type": file_type,
@@ -269,6 +290,19 @@ class PostprocessWorker:
                 "node_id": node_id,
                 "output_type": output_type
             }
+
+            # Optional inline base64 return
+            return_base64 = getattr(request_input, "return_base64", False) if request_input else False
+            if return_base64:
+                try:
+                    async with aiofiles.open(dest_path, "rb") as f:
+                        raw = await f.read()
+                    record["data_b64"] = base64.b64encode(raw).decode("ascii")
+                    record["size_bytes"] = len(raw)
+                except Exception as b64_err:
+                    logger.error(f"base64 encode failed for {dest_path}: {b64_err}")
+
+            return record
             
         except Exception as e:
             logger.error(f"Error processing output file {item}: {e}", exc_info=True)
@@ -278,6 +312,55 @@ class PostprocessWorker:
         """Async file copy"""
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, shutil.copy2, str(src), str(dst))
+
+    async def _convert_image(self, src_path: Path, convert_cfg) -> Optional[Path]:
+        """Convert image to target format. Returns new path with target extension."""
+        if not _PIL_AVAILABLE:
+            logger.warning("Pillow not installed; skipping convert_output")
+            return None
+
+        fmt = convert_cfg.format.lower()
+        opts = convert_cfg.options or {}
+
+        ext_map = {"jpeg": ".jpg", "jpg": ".jpg", "webp": ".webp", "png": ".png"}
+        new_ext = ext_map.get(fmt, f".{fmt}")
+        new_path = src_path.with_suffix(new_ext)
+
+        loop = asyncio.get_running_loop()
+
+        def _do_convert():
+            with Image.open(src_path) as im:
+                save_kwargs = {}
+                target_format = "JPEG" if fmt in ("jpeg", "jpg") else fmt.upper()
+
+                if target_format == "JPEG":
+                    save_kwargs["quality"] = int(opts.get("quality", 95))
+                    save_kwargs["optimize"] = True
+                    save_kwargs["progressive"] = bool(opts.get("progressive", True))
+                    sub = opts.get("chromaSubsampling")
+                    if sub == "4:4:4":
+                        save_kwargs["subsampling"] = 0
+                    elif sub == "4:2:2":
+                        save_kwargs["subsampling"] = 1
+                    elif sub == "4:2:0":
+                        save_kwargs["subsampling"] = 2
+                    if im.mode in ("RGBA", "LA", "P"):
+                        im = im.convert("RGB")
+                elif target_format == "WEBP":
+                    save_kwargs["quality"] = int(opts.get("quality", 90))
+                    save_kwargs["lossless"] = bool(opts.get("lossless", False))
+                    if opts.get("nearLossless"):
+                        save_kwargs["lossless"] = True
+                        save_kwargs["quality"] = 100
+                    save_kwargs["method"] = int(opts.get("effort", 4))
+                elif target_format == "PNG":
+                    save_kwargs["optimize"] = True
+                    save_kwargs["compress_level"] = int(opts.get("compress_level", 6))
+
+                im.save(new_path, target_format, **save_kwargs)
+            return new_path
+
+        return await loop.run_in_executor(None, _do_convert)
 
     async def _remove_file_async(self, path: Path) -> None:
         """Async file/symlink removal"""

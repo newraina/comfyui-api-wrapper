@@ -1,8 +1,31 @@
 import os
 import json
-from typing import List, Union, Dict, Annotated, Optional
+from typing import List, Union, Dict, Annotated, Optional, Literal
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, validator, model_validator
+
+
+class JpegOptions(BaseModel):
+    quality: int = Field(default=95)
+    chromaSubsampling: str = Field(default="4:4:4")
+    progressive: bool = Field(default=True)
+    mozjpeg: bool = Field(default=False)
+
+
+class WebpOptions(BaseModel):
+    quality: int = Field(default=90)
+    nearLossless: bool = Field(default=False)
+    effort: int = Field(default=4)
+    lossless: bool = Field(default=False)
+
+
+class PngOptions(BaseModel):
+    compress_level: int = Field(default=6)
+
+
+class ConvertOutputOptions(BaseModel):
+    format: Literal["jpeg", "webp", "png"]
+    options: Dict = Field(default_factory=dict)
 
 
 class S3Config(BaseModel):
@@ -82,6 +105,8 @@ class Input(BaseModel):
     workflow_json: Dict = Field(default_factory=dict)
     s3: Optional[S3Config] = Field(default=None)
     webhook: Optional[WebHook] = Field(default=None)
+    return_base64: bool = Field(default=False)
+    convert_output: Optional[ConvertOutputOptions] = Field(default=None)
     
     @model_validator(mode='after')
     def validate_workflow_mode(self):
